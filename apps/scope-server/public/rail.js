@@ -513,11 +513,19 @@
     if (!R.customWs.removed.includes(cwd)) R.customWs.removed.push(cwd);
     saveCustomWs();
     // Drop the workspace's sessions from local state so a deleted session can't
-    // keep streaming into any view, then reload: removal rewrites per-project
-    // config the whole app reads at boot (agent team, shared cwd, workspace list).
+    // keep streaming into any view, and update the shell in place. Reloading the
+    // whole document for a list change used to reset the app's window/rail
+    // geometry (and lost any in-progress UI state).
     state().sessions = (state().sessions || []).filter((s) => (s.cwd || "(unknown)") !== cwd);
     try { if (localStorage.getItem(CHAT_WS_KEY) === cwd) localStorage.removeItem(CHAT_WS_KEY); } catch {}
-    location.reload();
+    if ((state().cwd || "") === cwd) {
+      const next = workspaces()[0] || "";
+      if (typeof window.__setCwd === "function") window.__setCwd(next);
+    }
+    R.lastHtml = null;
+    R.lastMiniHtml = null;
+    window.SCOPE.renderSessions?.();
+    render();
   }
 
   // One delegated listener on the scroll container. Most specific target first:

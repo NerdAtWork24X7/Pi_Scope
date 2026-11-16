@@ -7,17 +7,19 @@ import type { AgentTeamContext, BatchTaskResult } from "./core";
 import { SessionLogger, displayName, isWritable, shortModel } from "./core";
 import { MAX_RESPONSE_LENGTH } from "./orchestration";
 import { toggleSidebar } from "./ui";
+import { registerQueueCommand } from "./queue";
 
 /** Shared "✓/✗ label - N task(s), F failed (Xs)" summary line for the batch
- *  renderResult. The aggregate elapsed is the sum of per-task elapsed times,
- *  which for a parallel batch is wall-clock-optimistic — it is labelled as
- *  total work, not batch duration. */
+ *  renderResult. The aggregate elapsed is wall-clock for parallel batches
+ *  (summing per-task times would count concurrent work more than once) and the
+ *  sum of per-task elapsed for serialized runs. */
 function batchSummary(d: any, label: string): [string, string] {
   const results: any[] = d.results ?? [];
   const n = results.length;
   const fails = results.filter(r => r.code !== 0).length;
   const ok = d.status === "done" && fails === 0;
-  const total = results.reduce((s, r) => s + (r.elapsed || 0), 0);
+  const summed = results.reduce((s, r) => s + (r.elapsed || 0), 0);
+  const total = d.parallel && typeof d.elapsed === "number" ? d.elapsed : summed;
   const elapsed = total ? ` (${Math.round(total / 1000)}s)` : "";
   return [ok ? "success" : "error", `${ok ? "✓" : "✗"} ${label} - ${n} task(s)${fails ? `, ${fails} failed` : ""}${elapsed}`];
 }
@@ -51,7 +53,7 @@ function capOutput(out: string): string {
  *  budget. The previous version stopped adding tasks at the cap, so one large
  *  (or a timed-out) result could hide every later task — including ones that
  *  completed — from the orchestrator, which then redid finished work. */
-function formatBatchParts(results: BatchTaskResult[]): string {
+export function formatBatchParts(results: BatchTaskResult[]): string {
   const completed = results.filter(r => r.code === 0).length;
   const failed = results.length - completed;
 
@@ -108,7 +110,7 @@ export function registerDispatchTool(pi: ExtensionAPI, team: AgentTeamContext) {
   pi.registerTool({
     name: "dispatch_agents",
     label: "Dispatch Agents",
-    description: "Delegate isolated tasks to specialized subagents — one {agent, task} entry per task (a single task is a one-element array). Always send the whole batch in one call; the scheduler decides concurrency from the parallel-dispatch setting: read-only tasks run in parallel when it is ON, and everything runs one at a time when it is OFF. A batch containing any agent with a destructive tool (edit/write) is always serialized regardless of the setting, so destructive work never races. Provide explicit objective, file paths, constraints, and required output format.",
+    description: "Delegate isolated tasks to specialized subagents — one {agent, task} entry per task (a single task is a one-element array). Prefer doing 1-3 file reads, a known-URL fetch, and small single-file edits directly; use this tool for broad search/mapping, multi-source research, or work that benefits from isolation/parallelism. Always send the whole batch in one call; the scheduler decides concurrency from the parallel-dispatch setting: read-only tasks run in parallel when it is ON, and everything runs one at a time when it is OFF. A batch containing any agent with a destructive tool (edit/write) is always serialized regardless of the setting, so destructive work never races. Provide explicit objective, file paths, constraints, and required output format.",
     parameters: Type.Object({
       tasks: Type.Array(
         Type.Object({
@@ -154,7 +156,8 @@ export function registerDispatchTool(pi: ExtensionAPI, team: AgentTeamContext) {
         const anyFail = r.results.some(res => res.code !== 0);
         // A single task returns its raw output; a batch gets the sectioned form.
         const finalOutput = single ? capOutput(r.results[0].output) : formatBatchParts(r.results);
-        const totalElapsed = r.results.reduce((s, res) => s + res.elapsed, 0);
+        const summedElapsed = r.results.reduce((s, res) => s + res.elapsed, 0);
+        const totalElapsed = parallel && typeof r.elapsed === "number" ? r.elapsed : summedElapsed;
         const status = anyFail ? "error" : "done";
 
         if (anyFail && team.wCtx) {
@@ -363,6 +366,8 @@ export function registerCommands(pi: ExtensionAPI, team: AgentTeamContext) {
       );
     },
   });
+
+  registerQueueCommand(pi, team);
 }
 
 

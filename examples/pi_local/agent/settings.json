@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "1.4.0",
+  "lastChangelogVersion": "1.5.2",
   "doubleEscapeAction": "tree",
   "quietStartup": true,
   "defaultProvider": "tokenharbor",
@@ -30,13 +30,9 @@
     "opencode-go/deepseek-v4.1-flash",
     "xiaomi-token-plan-ams/mimo-v2.6-flash",
     "xiaomi-token-plan-ams/mimo-v2.6-pro",
-    "opencode/space-bunny-free",
-    "opencode/mimo-v2.6-flash-free",
-    "tokenharbor/mimo-v2.6-flash:free",
-    "kilo/inclusionai/ling-3.1-flash",
-    "opencode-go/longcat-2.5-preview-free",
-    "opencode-go/cat-jam-free",
-    "opencode-go/glm-5.3-flash"
+    "opencode-go/iceman-contributor-free",
+    "tokenharbor/deepseek-v4.1-flash:free",
+    "tokenharbor/deepseek-v4.1-flash-1017"
   ],
   "extensions": [
     "+extensions/agent-team/index.ts",
@@ -55,5 +51,8 @@
   "compaction": {
     "enabled": true
   },
-  "editorPaddingX": 1
+  "editorPaddingX": 1,
+  "extensionChangelogVersions": {
+    "{\"source\":\"npm:pi-updater\",\"scope\":\"user\"}": "0.6.0"
+  }
 }

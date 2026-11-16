@@ -135,13 +135,17 @@ function setEnabledModels(list: string[]): void {
 const TOKENHARBOR_BASE_URL = (
   process.env.TOKENHARBOR_BASE_URL ?? "https://tokenharbor.ai/v1"
 ).replace(/\/+$/, "");
+// /v1/models omits input modalities; the public models page is the only
+// catalog surface that carries them (see fetchTokenHarborImageModelIds).
+const TOKENHARBOR_MODELS_URL =
+  `${TOKENHARBOR_BASE_URL.replace(/\/v1$/, "")}/models`;
 const TOKENHARBOR_TOS_URL = "https://tokenharbor.ai/terms";
 const FETCH_TIMEOUT_MS = 10_000;
 // Versioned because the disk cache stores the *mapped* ChatModelConfig[]
 // (reasoning/cost/compat already applied), not the raw catalog: a mapping
 // change must not be shadowed by a still-fresh 12h-old entry. Bump on any
 // change to mapTokenHarborModel.
-const TOKENHARBOR_CACHE_KEY = "tokenharbor-models-v2";
+const TOKENHARBOR_CACHE_KEY = "tokenharbor-models-v3";
 
 // =============================================================================
 // TokenHarbor — API key resolution
@@ -188,9 +192,11 @@ function resolveApiKey(): string {
  * are nullable when the catalog omits them — pi's cost is informational here
  * (the gateway bills upstream per-token usage), so omitted prices map to 0.
  *
- * The catalog carries no capability metadata: no `supported_parameters`, no
- * `architecture`, only `label`, `tier`, `blurb`, `tool_call`, and
- * `supports_prompt_cache`. Reasoning therefore cannot be detected from it.
+ * The catalog carries no capability metadata: no `supported_parameters` and no
+ * usable `architecture` (`input_modalities` is absent in practice), only
+ * `label`, `tier`, `blurb`, `tool_call`, and `supports_prompt_cache`.
+ * Reasoning therefore cannot be detected from it, and image support comes
+ * from the public models page instead (fetchTokenHarborImageModelIds).
  */
 interface TokenHarborModel {
   id: string;
@@ -228,9 +234,147 @@ function parseTokenHarborPrice(
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function mapTokenHarborModel(m: TokenHarborModel): ChatModelConfig {
-  const inputModalities = m.architecture?.input_modalities ?? ["text"];
-  const supportsImages = inputModalities.includes("image");
+/**
+ * Read image-capable model ids from the public /models page.
+ *
+ * `/v1/models` does not expose modalities, but the server-rendered model cards
+ * on tokenharbor.ai/models do: each card is a JSON object in the Next.js RSC
+ * payload with `surface` (the model id) and `inputModalities`. Speed builds
+ * (`-fast` / `-ultrafast`) are nested under their parent card and share its
+ * modalities. Returns an empty set when the page is unavailable — the catalog
+ * itself still loads, just without image input.
+ */
+function parseTokenHarborImageModelIds(html: string): Set<string> {
+  const imageModelIds = new Set<string>();
+
+  // Next.js streams the server-rendered rows as escaped JSON string chunks:
+  // self.__next_f.push([1,"…"]). Decode and concatenate them first.
+  let payload = "";
+  const chunkPattern = /self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)/g;
+  for (
+    let match = chunkPattern.exec(html);
+    match;
+    match = chunkPattern.exec(html)
+  ) {
+    try {
+      payload += JSON.parse(match[1]) as string;
+    } catch {
+      /* ignore a malformed RSC chunk */
+    }
+  }
+
+  /** The balanced JSON object starting at `start`, or null. */
+  const objectAt = (start: number): string | null => {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < payload.length; i++) {
+      const ch = payload[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}" && --depth === 0) {
+        return payload.slice(start, i + 1);
+      }
+    }
+    return null;
+  };
+
+  const rowStart = '{"surface":"';
+  let searchFrom = 0;
+  while (true) {
+    const start = payload.indexOf(rowStart, searchFrom);
+    if (start === -1) break;
+    searchFrom = start + rowStart.length;
+
+    const raw = objectAt(start);
+    if (!raw) continue;
+
+    let row: {
+      surface?: unknown;
+      inputModalities?: unknown;
+      speedBuilds?: unknown;
+    };
+    try {
+      row = JSON.parse(raw) as {
+        surface?: unknown;
+        inputModalities?: unknown;
+        speedBuilds?: unknown;
+      };
+    } catch {
+      continue;
+    }
+    if (
+      typeof row.surface !== "string" ||
+      !Array.isArray(row.inputModalities) ||
+      !row.inputModalities.includes("image")
+    ) {
+      continue;
+    }
+
+    imageModelIds.add(row.surface);
+    if (Array.isArray(row.speedBuilds)) {
+      for (const build of row.speedBuilds) {
+        const surface = (build as { surface?: unknown } | null)?.surface;
+        if (typeof surface === "string") imageModelIds.add(surface);
+      }
+    }
+  }
+
+  return imageModelIds;
+}
+
+async function fetchTokenHarborImageModelIds(): Promise<Set<string>> {
+  try {
+    const response = await fetch(TOKENHARBOR_MODELS_URL, {
+      headers: {
+        Accept: "text/html",
+        "User-Agent": "pi-tokenharbor-provider",
+      },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!response.ok) return new Set();
+    return parseTokenHarborImageModelIds(await response.text());
+  } catch (error) {
+    console.warn(
+      "[tokenharbor] Failed to read image capabilities from",
+      TOKENHARBOR_MODELS_URL,
+      error instanceof Error ? error.message : error,
+    );
+    return new Set();
+  }
+}
+
+function tokenHarborSupportsImages(
+  m: TokenHarborModel,
+  imageModelIds: Set<string>,
+): boolean {
+  if (m.architecture?.input_modalities?.includes("image")) return true;
+
+  // The page omits some catalog aliases. `:free` mirrors the paid id; a speed
+  // build (`-fast` / `-ultrafast`) or a regional/legal variant shares its base
+  // model's modalities.
+  let id = m.id;
+  while (true) {
+    if (imageModelIds.has(id)) return true;
+    const base = id
+      .replace(/:free$/, "")
+      .replace(/-(?:fast|ultrafast|legal)$/, "");
+    if (base === id) return false;
+    id = base;
+  }
+}
+
+function mapTokenHarborModel(
+  m: TokenHarborModel,
+  imageModelIds: Set<string>,
+): ChatModelConfig {
+  const supportsImages = tokenHarborSupportsImages(m, imageModelIds);
   const contextWindow = m.context_length || 200_000;
   const maxTokens =
     m.max_completion_tokens ?? m.max_output_tokens ?? Math.min(65_536, contextWindow);
@@ -273,10 +417,15 @@ async function fetchTokenHarborModels(
     Authorization: `Bearer ${token}`,
   };
 
-  const response = await fetch(`${TOKENHARBOR_BASE_URL}/models`, {
-    headers,
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
+  // The catalog and the public models page are independent requests, so run
+  // them together; the page only supplies input modalities.
+  const [response, imageModelIds] = await Promise.all([
+    fetch(`${TOKENHARBOR_BASE_URL}/models`, {
+      headers,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    }),
+    fetchTokenHarborImageModelIds(),
+  ]);
 
   if (!response.ok) {
     if (response.status === 401) {
@@ -301,7 +450,7 @@ async function fetchTokenHarborModels(
       if (outputMods.includes("image")) return false;
       return true;
     })
-    .map(mapTokenHarborModel);
+    .map((m) => mapTokenHarborModel(m, imageModelIds));
 }
 
 // =============================================================================

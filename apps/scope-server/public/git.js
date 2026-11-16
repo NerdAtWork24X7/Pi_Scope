@@ -63,6 +63,7 @@
   let fullscreen = false; // whether the detail pane is in fullscreen mode
   let changesFs = false; // whether the changes diff view is fullscreen
   let pendingSelect = ""; // cross-view "open this file's changes" request
+  let imageSeq = 0; // generation token so a late image response can't overwrite a newer file
 
   const selectedCwd = window.SCOPE.currentCwd;
 
@@ -107,6 +108,9 @@
   }
 
   // ─── Diff rendering (side-by-side split or unified) ────────────────────
+  const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp|ico|avif|svg)$/i;
+  function isImagePath(p) { return IMAGE_RE.test(String(p || "")); }
+
   function diffClass(line) {
     if (line.startsWith("+++") || line.startsWith("---")) return "gd-file";
     if (line.startsWith("@@")) return "gd-hunk";
@@ -221,6 +225,91 @@
     return b;
   }
 
+  // Image diffs: render the before/after sides instead of git's "Binary files
+  // differ" line. The server returns both sides as data URLs (working tree,
+  // index, or a commit), so a staged image shows HEAD vs index and an unstaged
+  // one shows HEAD vs the worktree.
+  function imagePanel(label, side, file) {
+    const panel = document.createElement("div");
+    panel.className = "git-image-panel";
+    const head = document.createElement("div");
+    head.className = "git-image-label";
+    head.textContent = label;
+    panel.appendChild(head);
+    const frame = document.createElement("div");
+    frame.className = "git-image-frame";
+    if (side && side.dataUrl) {
+      const img = document.createElement("img");
+      img.src = side.dataUrl;
+      img.alt = `${label}: ${file}`;
+      img.loading = "lazy";
+      frame.appendChild(img);
+    } else {
+      const empty = document.createElement("div");
+      empty.className = "git-image-empty";
+      empty.textContent = "not present";
+      frame.appendChild(empty);
+    }
+    panel.appendChild(frame);
+    return panel;
+  }
+
+  function renderImagePair(host, path, data) {
+    host.innerHTML = "";
+    const wrap = document.createElement("div");
+    wrap.className = "git-image-diff";
+    wrap.appendChild(imagePanel("before", data.old, path));
+    wrap.appendChild(imagePanel("after", data.new, path));
+    host.appendChild(wrap);
+  }
+
+  async function loadImagePair(host, path, oldRev, newRev) {
+    const token = ++imageSeq;
+    host.dataset.imageToken = String(token);
+    host.innerHTML = '<div class="empty-state">loading image…</div>';
+    const cwd = selectedCwd();
+    const { res, data } = await api("/git/image", { cwd, file: path, old: oldRev, new: newRev });
+    // A newer selection owns the slot now — discard this (stale) response.
+    if (host.dataset.imageToken !== String(token)) return;
+    if (!res.ok || !data.ok) {
+      host.innerHTML = `<div class="git-image-empty">could not load image: ${esc(data.error || res.status)}</div>`;
+      return;
+    }
+    renderImagePair(host, path, data);
+  }
+
+  /** A file block with a heading, for image sections inside a multi-file diff. */
+  function imageBlock(path, revs) {
+    const block = document.createElement("div");
+    block.className = "git-image-block";
+    const head = document.createElement("div");
+    head.className = "git-image-file";
+    head.textContent = path;
+    block.appendChild(head);
+    const host = document.createElement("div");
+    host.className = "git-image-host";
+    block.appendChild(host);
+    void loadImagePair(host, path, revs.oldRev, revs.newRev);
+    return block;
+  }
+
+  // Parse a multi-file diff into text hunks and image pairs. `revs` names the
+  // two sides of the whole diff (commit show / compare / worktree).
+  function renderDiffWithImages(text, revs) {
+    const wrap = document.createElement("div");
+    wrap.className = "git-diff-blocks";
+    const sections = parseDiffSections(text || "");
+    if (!sections.length) {
+      wrap.appendChild(renderDiffContent(text || ""));
+      return wrap;
+    }
+    for (const s of sections) {
+      if (isImagePath(s.path)) wrap.appendChild(imageBlock(s.path, revs || {}));
+      else wrap.appendChild(renderDiffContent(s.diff));
+    }
+    return wrap;
+  }
+
   function renderChangesDiff() {
     const d = currentDiff;
     diffHeader.innerHTML = "";
@@ -228,8 +317,11 @@
       diffHeader.innerHTML =
         `<span class="gdh-file" title="${esc(d.path)}">${esc(d.path)}</span>` +
         `<span style="color:var(--muted);font-size:11px">${esc(d.section)}${d.cached ? " · staged" : ""}</span>` +
-        `<span class="gdh-stat"><span class="a">+${d.add}</span> <span class="d">−${d.del}</span></span>`;
-      diffHeader.appendChild(modeToggle(renderChangesDiff));
+        (d.image
+          ? `<span class="gdh-stat" style="color:var(--muted)">image</span>`
+          : `<span class="gdh-stat"><span class="a">+${d.add}</span> <span class="d">−${d.del}</span></span>`);
+      // The split/unified toggle has no meaning for an image pair.
+      if (!d.image) diffHeader.appendChild(modeToggle(renderChangesDiff));
       const revBtn = document.createElement("button");
       revBtn.type = "button";
       revBtn.className = "btn-sm";
@@ -247,6 +339,13 @@
       diffHeader.appendChild(fsBtn);
     }
     diffBody.innerHTML = "";
+    if (d.image) {
+      const host = document.createElement("div");
+      host.className = "git-image-host";
+      diffBody.appendChild(host);
+      void loadImagePair(host, d.path, d.oldRev, d.newRev);
+      return;
+    }
     if (!d.text || !d.text.trim()) {
       diffBody.innerHTML = '<div class="git-diff-empty">no diff for this file</div>';
       return;
@@ -255,6 +354,18 @@
   }
 
   async function openDiff(path, cached, section) {
+    // Images are not textual: skip /git/diff (it would only say "Binary files
+    // differ") and let renderChangesDiff fetch the two image sides.
+    if (isImagePath(path)) {
+      selected = { path, cached: !!cached, section };
+      currentDiff = {
+        text: "", path, section, cached: !!cached, add: 0, del: 0, image: true,
+        oldRev: section === "untracked" ? "" : "HEAD",
+        newRev: cached ? "INDEX" : "WORKTREE",
+      };
+      renderChangesDiff();
+      return;
+    }
     diffHeader.innerHTML = "";
     diffBody.innerHTML = '<div class="empty-state">loading…</div>';
     const cwd = selectedCwd();
@@ -266,7 +377,7 @@
       if (line.startsWith("+") && !line.startsWith("+++")) add++;
       else if (line.startsWith("-") && !line.startsWith("---")) del++;
     }
-    currentDiff = { text: diffText, path, section, cached, add, del };
+    currentDiff = { text: diffText, path, section, cached, add, del, image: false };
     renderChangesDiff();
   }
 
@@ -898,7 +1009,10 @@
     };
     render();
     detailBody.appendChild(modeBar);
-    detailBody.appendChild(renderDiffContent(data.diff || ""));
+    detailBody.appendChild(renderDiffWithImages(data.diff || "", {
+      oldRev: data.sha1,
+      newRev: data.sha2 === "WORKTREE" ? "WORKTREE" : data.sha2,
+    }));
   }
 
   // ─── Fullscreen detail pane ────────────────────────────────────────────────
@@ -1014,6 +1128,10 @@
     if (mode === "changes" || mode === "files") {
       const fullDiff = data.diff || "";
       const sections = parseDiffSections(fullDiff);
+      // The two sides this commit's diff compares: its first parent (none for
+      // a root commit) and the commit itself. Image sections use these to load
+      // the bytes git's textual diff cannot show.
+      const revs = { oldRev: (data.parents || [])[0] || "", newRev: data.sha || "" };
 
       const layout = document.createElement("div");
       layout.className = "git-changes-layout";
@@ -1038,7 +1156,7 @@
         for (const s of sections) {
           const entry = document.createElement("div");
           entry.className = "git-changes-sidebar-file" + (activeFile === s.path ? " active" : "");
-          entry.innerHTML = `<span class="git-file-icon">📄</span><span>${esc(s.path)}</span>`;
+          entry.innerHTML = `<span class="git-file-icon">${isImagePath(s.path) ? "🖼" : "📄"}</span><span>${esc(s.path)}</span>`;
           entry.title = s.path;
           entry.onclick = () => { activeFile = s.path; renderSidebar(); renderMain(); };
           sidebar.appendChild(entry);
@@ -1053,17 +1171,20 @@
         main.innerHTML = "";
         const bar = document.createElement("div");
         bar.className = "git-diff-mode";
-        bar.appendChild(modeToggle(renderMain));
+        // No text layout to switch when a single image pair is on screen.
+        if (!(activeFile && isImagePath(activeFile))) bar.appendChild(modeToggle(renderMain));
         main.appendChild(bar);
 
-        let diffToShow;
         if (activeFile === null) {
-          diffToShow = fullDiff;
-        } else {
-          const section = sections.find(s => s.path === activeFile);
-          diffToShow = section ? section.diff : "";
+          main.appendChild(renderDiffWithImages(fullDiff, revs));
+          return;
         }
-        main.appendChild(renderDiffContent(diffToShow));
+        const section = sections.find(s => s.path === activeFile);
+        if (section && isImagePath(section.path)) {
+          main.appendChild(imageBlock(section.path, revs));
+          return;
+        }
+        main.appendChild(renderDiffContent(section ? section.diff : ""));
       };
 
       renderSidebar();
@@ -1105,7 +1226,7 @@
       `</div>` +
       `<div class="git-detail-label" style="margin-bottom:4px">Files changed</div>` +
       (data.files && data.files.length
-        ? data.files.map((f) => `<div class="git-detail-file"><span class="git-file-icon">📄</span><span>${esc(f)}</span></div>`).join("")
+        ? data.files.map((f) => `<div class="git-detail-file"><span class="git-file-icon">${isImagePath(f) ? "🖼" : "📄"}</span><span>${esc(f)}</span></div>`).join("")
         : `<div class="git-diff-empty">no files</div>`);
     return wrap;
   }

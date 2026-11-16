@@ -7,6 +7,8 @@
  * settings reader arrive through `api.kit`.
  */
 
+import { execFileSync } from "node:child_process";
+
 export function activate(api: any): void {
   const {
     fs,
@@ -174,6 +176,92 @@ export function activate(api: any): void {
       }
     }
     return jsonResponse({ cwd: absCwd, file, cached: false, untracked: false, diff: d.out });
+  });
+
+  // Image files have no textual diff — git only reports "Binary files … differ".
+  // The Git view renders a before/after pair instead, so this route hands it the
+  // bytes for either side of a change: the working tree, the index, or any
+  // commit-ish (`HEAD`, a SHA, `HEAD^`, …). Returning a data URL keeps the
+  // response JSON (the caller already sends its auth header) and lets the view
+  // drop the image straight into an <img> without a second authenticated fetch.
+  const IMAGE_MIME: Record<string, string> = {
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    gif: "image/gif",
+    webp: "image/webp",
+    bmp: "image/bmp",
+    ico: "image/x-icon",
+    avif: "image/avif",
+    svg: "image/svg+xml",
+  };
+  const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+
+  function imageMime(file: string): string {
+    const ext = path.extname(file).slice(1).toLowerCase();
+    return IMAGE_MIME[ext] || "application/octet-stream";
+  }
+
+  /** A safe revision token: empty (no side), a sentinel, or a commit-ish. */
+  function safeRev(value: string): string | null {
+    if (!value) return "";
+    if (value === "WORKTREE" || value === "INDEX") return value;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._/~^@{}-]*$/.test(value)) return null;
+    return value;
+  }
+
+  /** Raw bytes for `file` at `rev`, or null when that side does not exist. */
+  function readRevision(absCwd: string, rev: string, file: string): Buffer | null {
+    if (!rev) return null;
+    try {
+      if (rev === "WORKTREE") {
+        const abs = resolveWithinCwd(absCwd, file);
+        if (!abs) return null;
+        const st = fs.statSync(abs);
+        if (!st.isFile() || st.size > MAX_IMAGE_BYTES) return null;
+        return fs.readFileSync(abs);
+      }
+      const spec = rev === "INDEX" ? `:${file}` : `${rev}:${file}`;
+      // `git show` without an encoding returns raw bytes, which is exactly what
+      // a PNG/JPEG side needs; gitTry() decodes UTF-8 and would corrupt it.
+      const out = execFileSync("git", ["-C", absCwd, "show", spec], {
+        timeout: 20_000,
+        maxBuffer: MAX_IMAGE_BYTES,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      });
+      return Buffer.isBuffer(out) ? out : Buffer.from(out);
+    } catch {
+      return null;
+    }
+  }
+
+  function imageSide(buf: Buffer | null, mime: string) {
+    if (!buf) return null;
+    return { dataUrl: `data:${mime};base64,${buf.toString("base64")}`, bytes: buf.length };
+  }
+
+  api.route("GET", "/git/image", async (ctx) => {
+    const url = ctx.url;
+    const cwd = url.searchParams.get("cwd") ?? "";
+    const file = url.searchParams.get("file") ?? "";
+    if (!cwd || !file) return jsonResponse({ error: "missing cwd or file" }, 400);
+    const absCwd = requireCwd(cwd);
+    if (absCwd instanceof Response) return absCwd;
+    if (!resolveWithinCwd(absCwd, file)) return jsonResponse({ error: "invalid file path" }, 400);
+    const oldRev = safeRev(url.searchParams.get("old") ?? "");
+    const newRev = safeRev(url.searchParams.get("new") ?? "");
+    if (oldRev === null || newRev === null) return jsonResponse({ error: "invalid revision" }, 400);
+    if (!oldRev && !newRev) return jsonResponse({ error: "missing revision" }, 400);
+    const mime = imageMime(file);
+    const before = readRevision(absCwd, oldRev, file);
+    const after = readRevision(absCwd, newRev, file);
+    if (!before && !after) return jsonResponse({ ok: false, error: "image not found" }, 404);
+    return jsonResponse({
+      ok: true, cwd: absCwd, file, mime,
+      oldRev, newRev,
+      old: imageSide(before, mime),
+      new: imageSide(after, mime),
+    });
   });
 
   api.route("GET", "/git/log", async (ctx) => {

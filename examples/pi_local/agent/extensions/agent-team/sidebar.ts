@@ -9,7 +9,7 @@
 import { matchesKey, Key } from "@mariozechner/pi-tui";
 import type { AgentProc, AgentTeamContext, TeamMember } from "./core";
 import { agentNameKey, displayName, shortModel, clampDispatchTimeout } from "./core";
-import { updateTeamsYaml, discoverAllSkills, type Skill } from "./config";
+import { updateTeamsYaml, type Skill } from "./config";
 import { installMemoryEscEditor, removeMemoryEscEditor, toggleMemory } from "./memory";
 import { boxBorder, sidebarRow, statusDisplay } from "./helpers";
 
@@ -147,8 +147,10 @@ export function openSidebar(ctx: AgentTeamContext) {
       let subIdx = 0; // index within the subagents list
       let scrollTop = 0; // viewport offset into the rendered line list
       let viewport = 40; // last computed visible line count (page size for PgUp/PgDn)
-      // Snapshot ALL available skills (including disabled in settings.json) once when sidebar opens
-      const allSkills = discoverAllSkills();
+      // Snapshot ALL available skills (local, including disabled in
+      // settings.json, plus package/project skills pi has loaded) once when
+      // the sidebar opens.
+      const allSkills = ctx.allSkills();
       const agents = () => Array.from(ctx.procs.values());
 
       const component = {

@@ -18,7 +18,7 @@
 
 memory_model:
   model: xiaomi-token-plan-ams/mimo-v2.6-flash
-  active: true
+  active: false
 
 subagent_team:
   - name: file_reader

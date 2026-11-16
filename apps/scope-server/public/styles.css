@@ -4185,6 +4185,83 @@ body.layout-form #trajectory-inspector {
       padding: 4px 10px;
     }
 
+    /* Image diffs — before/after pairs where git's textual diff only says
+       "Binary files differ". */
+    .git-image-host {
+      padding: 10px 12px;
+    }
+
+    .git-image-block {
+      border-top: 1px solid var(--hairline);
+    }
+
+    .git-image-file {
+      font-family: var(--mono), var(--emoji);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent-ink);
+      padding: 8px 12px 0;
+      overflow-wrap: anywhere;
+    }
+
+    .git-image-diff {
+      display: flex;
+      gap: 10px;
+      align-items: stretch;
+      flex-wrap: wrap;
+    }
+
+    .git-image-panel {
+      flex: 1 1 220px;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      border: 1px solid var(--border);
+      border-radius: var(--r-card);
+      overflow: hidden;
+      background: var(--surface-2);
+    }
+
+    .git-image-label {
+      font-family: var(--mono), var(--emoji);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+      padding: 4px 9px;
+      border-bottom: 1px solid var(--hairline);
+      background: var(--surface);
+    }
+
+    .git-image-frame {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 10px;
+      min-height: 90px;
+      background:
+        linear-gradient(45deg, var(--row-hover) 25%, transparent 25%, transparent 75%, var(--row-hover) 75%) 0 0 / 18px 18px,
+        linear-gradient(45deg, var(--row-hover) 25%, transparent 25%, transparent 75%, var(--row-hover) 75%) 9px 9px / 18px 18px,
+        var(--surface);
+    }
+
+    .git-image-frame img {
+      display: block;
+      max-width: 100%;
+      max-height: 62vh;
+      object-fit: contain;
+      image-rendering: auto;
+    }
+
+    .git-image-empty {
+      color: var(--muted);
+      font-style: italic;
+      font-size: 12.5px;
+      padding: 10px;
+    }
+
     .git-split {
       font-family: var(--mono), var(--emoji);
       font-size: 12.5px;
@@ -10347,20 +10424,24 @@ body.layout-form.sidebar-collapsed #workspace-sidebar {
   width: 56px;
 }
 
-body.sidebar-collapsed .sidebar-brand {
+/* Scoped to the global aside on purpose: the Chat view reuses the same
+ * `.chat-rail` / `.sidebar-brand` markup for its own in-layout rail, and an
+ * unscoped collapsed-sidebar rule turned that rail into a session-only strip
+ * with no workspace rows and no New-session button. */
+body.sidebar-collapsed #workspace-sidebar .sidebar-brand {
   height: 55px;
   padding: 0;
   justify-content: center;
 }
 
-body.sidebar-collapsed .sidebar-brand-text,
-body.sidebar-collapsed .sidebar-actions,
-body.sidebar-collapsed .sidebar-projects,
-body.sidebar-collapsed .sidebar-brand #btn-clear-all {
+body.sidebar-collapsed #workspace-sidebar .sidebar-brand-text,
+body.sidebar-collapsed #workspace-sidebar .sidebar-actions,
+body.sidebar-collapsed #workspace-sidebar .sidebar-projects,
+body.sidebar-collapsed #workspace-sidebar .sidebar-brand #btn-clear-all {
   display: none;
 }
 
-body.sidebar-collapsed .chat-rail-scroll {
+body.sidebar-collapsed .sidebar-rail .chat-rail-scroll {
   padding: 8px 0;
   display: flex;
   flex-direction: column;
@@ -10368,7 +10449,7 @@ body.sidebar-collapsed .chat-rail-scroll {
   gap: 6px;
 }
 
-body.sidebar-collapsed .chat-ws {
+body.sidebar-collapsed .sidebar-rail .chat-ws {
   display: none;
 }
 

@@ -59,16 +59,27 @@ export interface AgentProc {
   resolveDispatch: ((output: string, code: number) => void) | null;
   autoCompacted: boolean;        // true if subagent hit auto-compaction
   /** True once the harness stopped this dispatch for a stuck loop (repeated
-   *  identical tool call, or sustained tool use with no assistant text). Late
-   *  `agent_end`/close events must not overwrite the STUCK_LOOP signal. */
+   *  identical tool call, or too many consecutive tool-only turns with no
+   *  visible text). Late `agent_end`/close events must not overwrite the
+   *  STUCK_LOOP signal. */
   stuckAborted: boolean;
   /** Loop guard: tool-call signature → occurrences in the current dispatch. */
   toolSigCounts: Map<string, number>;
-  /** Loop guard: tool calls made since the last assistant text was emitted in
-   *  the current dispatch (reset to 0 on every assistant text, including the
-   *  first). A streak — not a lifetime total — so a subagent that reports once
-   *  and then loops forever with tool calls still trips STUCK_TOOL_LIMIT. */
+  /** Loop guard: raw tool calls made since the last assistant text was emitted
+   *  in the current dispatch (reset to 0 on every assistant text, including
+   *  the first). Informational for the result message and the backstop for the
+   *  turn-count rule (see `turnsSinceAssistantText`), so a long but productive
+   *  search streak is not killed merely for exceeding the old 40-call cap. */
   toolsSinceAssistantText: number;
+  /** Loop guard: consecutive assistant turns that declared tool calls but
+   *  emitted no visible text. Counted at message end (see handleMessageEnd)
+   *  and reset on any assistant text, so a read-only search agent that batches
+   *  many calls into a few turns before its single final report is tolerated. */
+  turnsSinceAssistantText: number;
+  /** Bounded trace (last few tool calls, formatted `name args`) for the current
+   *  dispatch. Attached to STUCK_LOOP results so the orchestrator can see what
+   *  the stopped worker had already explored instead of redoing it blind. */
+  recentTools: string[];
   compactionCount: number;       // auto-compactions in the current dispatch (abort at cap)
   sessionFile: string;
   systemPromptFile: string;
@@ -92,6 +103,20 @@ export interface TeamMember {
   model?: string;
   /** Whether this subagent is active. Defaults to true when absent. */
   active?: boolean;
+}
+
+/** One `/queue` item. `agent` is set when the task targets a specific
+ *  subagent (dispatched directly); absent means a normal orchestrator turn.
+ *  `orchestrator` marks an explicit `/queue orchestrator <task>` target: it
+ *  runs on the same path as an untargeted task, but is labelled in the UI.
+ *  `newSession` runs the item in a fresh pi session (clean context) once the
+ *  previous run has settled. */
+export interface QueuedTask {
+  id: number;
+  task: string;
+  agent?: string;
+  orchestrator?: boolean;
+  newSession?: boolean;
 }
 
 export interface MemoryState {
@@ -167,8 +192,12 @@ export interface AgentTeamContext {
   orchestratorModel: string;
   cachedExtPaths: string[];
   sessionDir: string;
-  /** Cached skills list for the system prompt. Computed once per session. */
-  skillsCache: Array<{ name: string; description: string; dir: string }>;
+  /** Cached skills list for the system prompt. Computed once per session.
+   *  Includes local skills plus package/project skills pi has loaded. */
+  skillsCache: Array<{ name: string; description: string; dir: string; path?: string }>;
+  /** Every skill shown in the sidebar: local skills (including ones disabled
+   *  in settings.json) plus package/project skills pi has loaded. */
+  allSkills: () => Array<{ name: string; description: string; dir: string; path?: string }>;
   /** Cached AGENTS.md content for the system prompt. Computed once per session. */
   agentMdCache: string | null;
   allDefs: AgentDef[];
@@ -185,6 +214,21 @@ export interface AgentTeamContext {
    *  agent-team-config.json; reloaded live by the config watcher. */
   dispatchTimeoutMs: number;
   batchClones: Set<AgentProc>;
+  /** FIFO queue of `/queue` tasks (session-local). */
+  taskQueue: QueuedTask[];
+  /** Task currently running from the queue, if any. */
+  queueActive: QueuedTask | null;
+  queuePaused: boolean;
+  queueNextId: number;
+  /** Set while a queued user message was sent but its run has not started yet;
+   *  guards duplicate settle events from launching another task. */
+  queueAwaitingStart: boolean;
+  /** Set while a targeted queue item is being dispatched directly. */
+  queueDraining: boolean;
+  /** Abort handle for a queue item dispatched straight to a subagent. */
+  queueAbort: AbortController | null;
+  /** True once a queued task has run; drives the completion notice. */
+  queueRanAny: boolean;
   /** Set of agent names that are temporarily disabled by the user */
   disabledAgents: Set<string>;
   /** Skill directory names enabled for orchestrator system prompt. Empty = none. */
@@ -228,6 +272,18 @@ export interface AgentTeamContext {
   /** Dispatch a batch of {agent, task} pairs — parallel when `parallelDispatch`
    *  is on and every task is read-only, otherwise strictly serialized. */
   dispatchTasks: (tasks: Array<{ agent: string; task: string }>, signal?: AbortSignal) => Promise<BatchDispatchResult>;
+  /** Inject a normal user turn (used by the task queue). */
+  sendUserMessage: (text: string) => void;
+  /** Inject a custom, extension-originated message into the session. */
+  sendCustomMessage: (
+    message: { customType: string; content: string; display: boolean; details?: any },
+    options?: { triggerTurn?: boolean },
+  ) => void;
+  /** Apply a model to the current session (used to carry the selection into
+   *  a fresh session started by `/queue new`). */
+  setModel: (model: any) => Promise<boolean>;
+  /** Apply a thinking level to the current session. */
+  setThinkingLevel: (level: any) => void;
 }
 
 // ── Utilities ──
@@ -257,9 +313,9 @@ export function parseModelId(full: string): { provider: string | undefined; mode
  *  fallback). A subagent's skills never come through here — they are read from
  *  that subagent's own `agents/<name>.md` `skills:` key (see spawnProc). */
 export function filterSkills(
-  skills: Array<{ name: string; description: string; dir: string }>,
+  skills: Array<{ name: string; description: string; dir: string; path?: string }>,
   enabledSet: Set<string>,
-): Array<{ name: string; description: string; dir: string }> {
+): Array<{ name: string; description: string; dir: string; path?: string }> {
   if (enabledSet.size === 0) return [];
   return skills.filter(s => enabledSet.has(s.dir));
 }
@@ -316,6 +372,8 @@ export function blankProcState(): Omit<AgentProc, "def" | "model" | "teamModel">
     stuckAborted: false,
     toolSigCounts: new Map(),
     toolsSinceAssistantText: 0,
+    turnsSinceAssistantText: 0,
+    recentTools: [],
     compactionCount: 0,
     sessionFile: "", systemPromptFile: "", lastPromptHash: undefined,
     streamLineBuf: "",
@@ -353,6 +411,8 @@ export function resetForDispatch(ap: AgentProc) {
   ap.stuckAborted = false;
   ap.toolSigCounts.clear();
   ap.toolsSinceAssistantText = 0;
+  ap.turnsSinceAssistantText = 0;
+  ap.recentTools.length = 0;
   ap.compactionCount = 0;
   ap.toolCount = 0;
   ap.task = "";
@@ -360,6 +420,58 @@ export function resetForDispatch(ap: AgentProc) {
   ap.debugLines = 0;
   clearTimers(ap);
   if (ap.readyTimeout) { clearTimeout(ap.readyTimeout); ap.readyTimeout = undefined; }
+}
+
+// ── Loop guard (pure) ──
+
+/** True when an assistant message contains non-empty visible text. */
+export function messageHasVisibleText(msg: any): boolean {
+  const content = msg?.content;
+  if (typeof content === "string") return content.trim().length > 0;
+  if (!Array.isArray(content)) return false;
+  return content.some((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.trim().length > 0);
+}
+
+/** Number of tool calls declared by an assistant message. */
+export function messageDeclaredToolCalls(msg: any): number {
+  const content = msg?.content;
+  if (!Array.isArray(content)) return 0;
+  return content.filter((b: any) => b?.type === "toolCall").length;
+}
+
+/** Evaluate one completed assistant message for the no-text loop guard.
+ *
+ *  A "silent turn" is an assistant message that declared tool calls but
+ *  produced no visible text. The guard trips only when BOTH thresholds are
+ *  reached: `turnLimit` silent turns and `callLimit` raw calls in the same
+ *  streak. The turn limit tolerates an agent batching many calls per turn; the
+ *  raw-call backstop keeps one enormous turn from running unbounded. Counting
+ *  turns (not raw calls) is what lets a read-only search agent do 100+ lookups
+ *  before its single final report without being mislabelled a stuck loop.
+ *
+ *  Pure (no ctx/process access) so the thresholds and reset semantics are
+ *  unit-testable; `hasVisibleText` is passed separately from the message so the
+ *  caller can include streamed text that the provider did not echo in content. */
+export function evaluateStuckTurn(args: {
+  turns: number;
+  calls: number;
+  hasVisibleText: boolean;
+  stopReason?: string;
+  message: any;
+  turnLimit: number;
+  callLimit: number;
+}): { turns: number; reason: string | null } {
+  if (args.hasVisibleText) return { turns: 0, reason: null };
+  // An errored/aborted message may be re-streamed by auto-retry; don't count it.
+  if (args.stopReason === "error" || args.stopReason === "aborted") return { turns: args.turns, reason: null };
+  const declared = messageDeclaredToolCalls(args.message);
+  if (declared === 0) return { turns: args.turns, reason: null };
+  const turns = args.turns + 1;
+  const calls = args.calls + declared;
+  if (turns >= args.turnLimit && calls >= args.callLimit) {
+    return { turns, reason: `${turns} tool-only turns (${calls} tool calls) without producing any answer` };
+  }
+  return { turns, reason: null };
 }
 
 // ── Parallel dispatch primitives ──
@@ -379,6 +491,10 @@ export interface BatchDispatchResult {
   ok: boolean;
   error?: string;
   results: BatchTaskResult[];
+  /** Wall-clock duration of the whole batch (ms). Parallel batches must report
+   *  this instead of summing per-task elapsed times, which double-counts
+   *  concurrent work. */
+  elapsed?: number;
 }
 
 /** Classify a raw tool allowlist as writable (can mutate files → serialized)

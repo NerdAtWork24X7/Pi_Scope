@@ -490,19 +490,19 @@ describe("chat workspaces", () => {
     assert.ok(posted.some((r) => r.body.action === "addWorkspace" && r.body.path === NEW), "addWorkspace posted");
   });
 
-  test("removing the active workspace force-reloads the app and clears the canvas", async () => {
+  test("removing the active workspace updates in place and clears the canvas", async () => {
     await boot({ sessions: [makeSession(SESS_A)] });
     page.on("dialog", (d) => d.accept());
     await wsRow(page, WS_A).click();
     await page.waitForSelector(".chat-ws.active");
 
-    // Removing a workspace rewrites per-project config read at boot, so the app
-    // reloads itself. Wait for that navigation, then assert the reloaded app.
-    const reloaded = page.waitForEvent("load", { timeout: 5000 });
+    // Removing a workspace used to reload the whole document (which reset the
+    // window/rail geometry). It must now update the list in place.
+    let reloaded = false;
+    page.once("load", () => { reloaded = true; });
     await wsRow(page, WS_A).locator(".chat-ws-remove").click();
-    await reloaded;
-    await page.waitForFunction(() => window.__SCOPE_STATE?.sessionsLoaded === true);
     await page.waitForFunction((cwd) => !document.querySelector(`.chat-ws[data-cwd="${cwd}"]`), WS_A);
+    assert.equal(reloaded, false, "no full document reload");
     assert.match(await canvas(), /Chat with your coding agent/);
     assert.equal(await page.locator("#chat-composer").isVisible(), false);
   });
@@ -515,8 +515,8 @@ describe("chat workspaces", () => {
   test("REGRESSION: a removed workspace stays removed after a reload even if another project lists it", async () => {
     // The rail is a union of every project's chatWorkspaces, but a removal is
     // written only to the ACTIVE project's config — so another project may still
-    // list the workspace. The union merge must not resurrect it (reported: the
-    // removed workspace shows again after the automatic reload).
+    // list the workspace. The union merge must not resurrect it on the next
+    // document load.
     await boot({
       sessions: [],
       team: defaultTeam({ chatWorkspaces: [WS_A] }),
@@ -526,15 +526,22 @@ describe("chat workspaces", () => {
     assert.equal(await wsRow(page, WS_A).count(), 0, "another project's listing does not resurrect a removed workspace");
   });
 
-  test("deleting a session row removes it from the rail", async () => {
+  test("deleting a session row removes it from the rail without resizing or reloading the app", async () => {
     await boot({ sessions: [makeSession(SESS_A)], seed: { "scope-chat-ws-expanded": JSON.stringify([WS_A]) } });
     page.on("dialog", (d) => d.accept());
     await page.waitForSelector(`.ws-sess[data-sid="sess-a"]`);
+    const railWidth = () => page.evaluate(() =>
+      Math.round(document.getElementById("chat-workspace-rail").getBoundingClientRect().width));
+    const before = await railWidth();
+    let reloaded = false;
+    page.once("load", () => { reloaded = true; });
     // The delete affordance only appears on row hover (CSS :hover → display).
     await sessRow(page, "sess-a").hover();
     await sessDel(page, "sess-a").click();
     await page.waitForFunction(() => !document.querySelector('.ws-sess[data-sid="sess-a"]'));
     assert.ok(mock.requests.some((r) => r.method === "DELETE" && r.path === "/sessions/sess-a"), "DELETE issued");
+    assert.equal(await railWidth(), before, "the rail keeps its geometry");
+    assert.equal(reloaded, false, "no full document reload");
   });
 
   test("opening a session from another workspace follows that project", async () => {
@@ -1972,6 +1979,21 @@ describe("chat sidebar toggle", () => {
     } finally {
       await ctx.close();
     }
+  });
+
+  test("REGRESSION: a collapsed global sidebar does not restyle the Chat rail", async () => {
+    // Reported flow: collapse the global sidebar in Single, switch to Chat —
+    // the aside's `sidebar-collapsed` rules were unscoped, so they hid the chat
+    // rail's workspace rows and New-session button, leaving only session rows.
+    await boot({ sessions: [makeSession(SESS_A)], seed: { "scope-sidebar-collapsed": "1" } });
+    await page.waitForSelector(`.chat-ws[data-cwd="${WS_A}"]`, { state: "visible" });
+    assert.equal(
+      await page.evaluate(() => document.body.classList.contains("sidebar-collapsed")),
+      false,
+      "the aside's collapse class never reaches Chat",
+    );
+    assert.equal(await page.locator("#chat-new-rail").isVisible(), true, "New session stays in the chat rail");
+    assert.equal(await page.locator("#chat-ws-add").isVisible(), true, "＋ Add stays in the chat rail");
   });
 
   test("leaving Chat hands the same button back to the global aside", async () => {

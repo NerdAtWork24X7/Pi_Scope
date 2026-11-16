@@ -4,7 +4,7 @@ import { writeFileSync, existsSync } from "fs";
 import { join } from "path";
 import type { AgentProc } from "./core";
 import { spawnRpcSubprocess } from "./core";
-import { SessionLogger, agentKey, agentNameKey, clearTimers, resetForDispatch, blankProcState, displayName, extractLastLine, isWritable, parseModelId, safeUnlink, shortModel, MAX_COLLECTED_TEXT, DEFAULT_DISPATCH_TIMEOUT_MS, type BatchDispatchResult, type BatchTaskResult, type AgentDef } from "./core";
+import { SessionLogger, agentKey, agentNameKey, clearTimers, resetForDispatch, blankProcState, displayName, evaluateStuckTurn, extractLastLine, isWritable, messageHasVisibleText, parseModelId, safeUnlink, shortModel, MAX_COLLECTED_TEXT, DEFAULT_DISPATCH_TIMEOUT_MS, type BatchDispatchResult, type BatchTaskResult, type AgentDef } from "./core";
 import type { AgentTeamContext, AgentMode } from "./core";
 import { resolveSkillPath } from "./config";
 import { buildExtensionCliArgs } from "./extensions";
@@ -23,14 +23,18 @@ export const PONG_TIMEOUT = 600_000;  // 10 min — inactivity (reset on any RPC
  *  AND same arguments) this many times within one dispatch. Healthy agents in
  *  measured runs repeated a signature at most twice, so this has high precision. */
 export const STUCK_REPEAT_LIMIT = 3;
-/** Loop guard: stop a subagent that makes this many consecutive tool calls
- *  without emitting any assistant text. A worker that acts forever and never
- *  reports cannot converge — it would otherwise run until the wall-clock cap
- *  (or a provider timeout) and return nothing. The count is a streak that
- *  resets on every assistant text (see `toolsSinceAssistantText`), so a
- *  subagent that answers once and then loops forever is still stopped; healthy
- *  agents keep reporting, so this never fires on a productive worker. */
-export const STUCK_TOOL_LIMIT = 40;
+/** Loop guard: stop a subagent that has produced this many consecutive
+ *  assistant turns containing tool calls but no visible text. Counted per
+ *  assistant message (see handleMessageEnd), so a search agent that batches
+ *  many calls into one turn is not killed for doing legitimate work. */
+export const STUCK_TURN_LIMIT = 15;
+/** Loop guard backstop: raw tool calls allowed in the same no-text streak
+ *  before the turn rule may fire. Deliberately far above a normal search run
+ *  (file_reader's own budget is 25; real dispatches reach 40–100), so broad
+ *  read-only reconnaissance is not mistaken for a loop. The exact-repeat rule
+ *  below is the high-precision signal; this one only bounds an agent that
+ *  keeps acting without ever reporting. */
+export const STUCK_TOOL_LIMIT = 120;
 
 /** Post-process a subagent's static system prompt before it is handed to the
  *  `pi` subprocess. This is the single hook where the subagent prompt can be
@@ -163,38 +167,42 @@ function toolSignature(ev: any): string {
 
 /** Terminate the dispatch with a STUCK_LOOP signal (including the concrete
  *  reason) so the orchestrator narrows and re-dispatches, instead of waiting
- *  for the wall-clock cap. Mirrors abortTooLarge. */
+ *  for the wall-clock cap. Mirrors abortTooLarge. Any assistant text already
+ *  produced and a short trace of recent tool calls are attached so the work is
+ *  not silently discarded. */
 function abortStuck(ctx: AgentTeamContext, ap: AgentProc, why: string) {
   if (ap.stuckAborted) return;
   ap.stuckAborted = true;
   ctx.logger.logErrorBox(ap, "STUCK LOOP", `${why} — stopping the subagent`);
-  ctx.resolveIfPending(ap, `STUCK_LOOP: ${why}. The subagent was repeating itself without converging and was stopped. Narrow the scope (specific files/sections) and re-dispatch.`, 1);
+  const partial = capturedText(ap);
+  const trace = ap.recentTools.length
+    ? `\n\n--- Last tool calls before the stop ---\n${ap.recentTools.map(t => `- ${t}`).join("\n")}`
+    : "";
+  const partialBlock = partial
+    ? `\n\n--- Partial output captured before the stop ---\n${partial}`
+    : "";
+  ctx.resolveIfPending(ap, `STUCK_LOOP: ${why}. The subagent was stopped because it was not converging. Narrow the scope (specific files/sections) and re-dispatch.${partialBlock}${trace}`, 1);
   ctx.killProc(ap, true);
   if (ctx.wCtx) ctx.wCtx.ui.notify(ctx.tag(ap, "stuck loop — stopped"), "error");
   ctx.invalidate();
 }
 
-/** Record one tool call and report whether the subagent has become stuck.
- *  Two independent rules, both calibrated against real runs:
- *    1. the exact same tool call repeated ≥ STUCK_REPEAT_LIMIT times, or
- *    2. ≥ STUCK_TOOL_LIMIT consecutive tool calls with no assistant text
- *       emitted in between (the streak resets on every assistant text, so a
- *       subagent that reported once and then loops is still caught).
- *  Either means the subagent stopped making progress; returning true tells the
- *  caller to skip the call (the dispatch has already been resolved + killed). */
+/** Record one tool call and report whether it repeated enough to be a loop.
+ *  The rule here is high-precision: the exact same tool call (name + arguments)
+ *  repeated ≥ STUCK_REPEAT_LIMIT times. The no-text rule is evaluated per
+ *  assistant turn in handleMessageEnd (see STUCK_TURN_LIMIT / STUCK_TOOL_LIMIT),
+ *  not here, because a message ends before its tool calls execute. Returning
+ *  true tells the caller to skip the call (the dispatch has already been
+ *  resolved + killed). */
 function noteToolCall(ctx: AgentTeamContext, ap: AgentProc, ev: any): boolean {
   if (ap.status !== "running" || ap.stuckAborted) return false;
   if (!ap.toolSigCounts) ap.toolSigCounts = new Map();
   const sig = toolSignature(ev);
   const n = (ap.toolSigCounts.get(sig) ?? 0) + 1;
   ap.toolSigCounts.set(sig, n);
-  const sinceText = ++ap.toolsSinceAssistantText;
+  ap.toolsSinceAssistantText++;
   if (n >= STUCK_REPEAT_LIMIT) {
     abortStuck(ctx, ap, `repeated the same ${ev.toolName ?? ev.name ?? "tool"} call ${n}× with identical arguments`);
-    return true;
-  }
-  if (sinceText >= STUCK_TOOL_LIMIT) {
-    abortStuck(ctx, ap, `${sinceText} tool calls without producing any answer`);
     return true;
   }
   return false;
@@ -374,9 +382,12 @@ export function handleMessageUpdate(ctx: AgentTeamContext, ap: AgentProc, ev: an
   const delta = ev.assistantMessageEvent;
   if (delta?.type !== "text_delta") return;
   const chunk = delta.delta || "";
-  // Assistant text clears the "no-report" streak that STUCK_TOOL_LIMIT measures:
-  // only uninterrupted stretches of unreported tool work count as a loop.
-  if (chunk) ap.toolsSinceAssistantText = 0;
+  // Assistant text clears both loop-guard streaks: only an uninterrupted run
+  // of tool work with no visible report counts as a potential loop.
+  if (chunk) {
+    ap.toolsSinceAssistantText = 0;
+    ap.turnsSinceAssistantText = 0;
+  }
   ap.collectedText += chunk;
   ap.currentMessageText += chunk;
   // Cap collectedText and currentMessageText to prevent unbounded memory
@@ -425,8 +436,25 @@ export function handleMessageEnd(ctx: AgentTeamContext, ap: AgentProc, ev: any) 
   // Don't promote partial text from an errored/aborted stream — a following
   // auto-retry re-streams the real message and would overwrite it anyway.
   const stop = ev.message?.stopReason;
-  if (ap.currentMessageText.trim()) ap.toolsSinceAssistantText = 0;
+  const visibleText = ap.currentMessageText.trim().length > 0 || messageHasVisibleText(ev.message);
+  if (visibleText) ap.toolsSinceAssistantText = 0;
   if (stop !== "error" && stop !== "aborted" && ap.currentMessageText.trim()) ap.lastAssistantText = ap.currentMessageText;
+  // Loop guard: one silent turn = a completed assistant message that declared
+  // tool calls but produced no visible text. See evaluateStuckTurn for why the
+  // trip needs both the turn and raw-call thresholds.
+  const turn = evaluateStuckTurn({
+    turns: ap.turnsSinceAssistantText,
+    calls: ap.toolsSinceAssistantText,
+    hasVisibleText: visibleText,
+    stopReason: stop,
+    message: ev.message,
+    turnLimit: STUCK_TURN_LIMIT,
+    callLimit: STUCK_TOOL_LIMIT,
+  });
+  ap.turnsSinceAssistantText = turn.turns;
+  if (turn.reason && ap.status === "running" && !ap.stuckAborted) {
+    abortStuck(ctx, ap, turn.reason);
+  }
   ap.currentMessageText = "";
   ctx.invalidate();
 }
@@ -449,8 +477,9 @@ function fmtToolArg(v: unknown): string {
 
 export function handleToolStart(ctx: AgentTeamContext, ap: AgentProc, ev: any) {
   ap.toolCount++;
-  // Loop guard: a subagent that repeats itself (or never reports) is stopped
-  // here with a concrete reason instead of burning the whole dispatch budget.
+  // Loop guard: an exact repeat is stopped here with a concrete reason instead
+  // of burning the whole dispatch budget. The no-text rule runs per assistant
+  // turn in handleMessageEnd (message_end fires before tool execution).
   if (noteToolCall(ctx, ap, ev)) return;
   let detail = "";
   let args: unknown = ev.args;
@@ -473,7 +502,13 @@ export function handleToolStart(ctx: AgentTeamContext, ap: AgentProc, ev: any) {
   }
   // Never render a bare tool name: a call with no visible args is still
   // meaningful, and a blank detail reads as a logging bug.
-  ctx.logger.logToolStart(ap, ev.toolName, detail || "(no args)");
+  const toolName = ev.toolName ?? ev.name ?? "?";
+  const detailText = detail || "(no args)";
+  if (ap.recentTools) {
+    ap.recentTools.push(`${toolName} ${detailText}`.slice(0, 160));
+    if (ap.recentTools.length > 8) ap.recentTools.splice(0, ap.recentTools.length - 8);
+  }
+  ctx.logger.logToolStart(ap, toolName, detailText);
   ctx.invalidate();
 }
 
@@ -621,6 +656,8 @@ export async function runAgent(
   ap.task = task;
   ap.toolCount = 0;
   ap.toolsSinceAssistantText = 0;
+  ap.turnsSinceAssistantText = 0;
+  ap.recentTools.length = 0;
   ap.elapsed = 0;
   ap.tokensUsed = 0;
   ap.tokensOut = 0;
@@ -763,7 +800,12 @@ interface CloneSpec {
  *  with abort handling and per-task result capture. `max = 1` makes the pool
  *  strictly sequential in `specs` order (the serialized dispatch path). Tasks
  *  still queued when an abort arrives are marked Aborted instead of
- *  spawning new work. */
+ *  spawning new work.
+ *
+ *  A task-level failure — including a STUCK_LOOP abort or a thrown error —
+ *  is recorded in that task's own result slot. It never cancels sibling
+ *  workers or discards results they already produced; the batch is assembled
+ *  from every slot (see formatBatchParts). */
 async function runClonePool(
   ctx: AgentTeamContext,
   specs: CloneSpec[],
@@ -779,22 +821,23 @@ async function runClonePool(
     let cursor = 0;
     const runOne = async (idx: number) => {
       const spec = specs[idx];
-      if (signal?.aborted) {
-        results[idx] = { agent: spec.agent, task: spec.task, output: "Aborted", code: 1, elapsed: 0, error: "Aborted" };
-        return;
-      }
-      const clone = makeClone(spec.def, spec.model, spec.teamModel, `${spec.agent}-${idx}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
-      clones.push(clone);
-      ctx.batchClones.add(clone);
+      let clone: AgentProc | null = null;
       try {
+        if (signal?.aborted) {
+          results[idx] = { agent: spec.agent, task: spec.task, output: "Aborted", code: 1, elapsed: 0, error: "Aborted" };
+          return;
+        }
+        clone = makeClone(spec.def, spec.model, spec.teamModel, `${spec.agent}-${idx}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+        clones.push(clone);
+        ctx.batchClones.add(clone);
         const r = await runAgent(ctx, clone, spec.task);
         results[idx] = { agent: spec.agent, task: spec.task, output: r.output, code: r.code, elapsed: r.elapsed, error: null };
       } catch (e: any) {
         const msg = `${spec.agent} failed: ${String(e?.message || e)}`;
-        ctx.logger.logErrorBox(clone, "DISPATCH ERROR", msg);
+        if (clone) ctx.logger.logErrorBox(clone, "DISPATCH ERROR", msg);
         results[idx] = { agent: spec.agent, task: spec.task, output: msg, code: 1, elapsed: 0, error: msg };
       } finally {
-        ctx.batchClones.delete(clone);
+        if (clone) ctx.batchClones.delete(clone);
       }
     };
     const worker = async () => {
@@ -802,6 +845,21 @@ async function runClonePool(
       while ((i = cursor++) < specs.length) await runOne(i);
     };
     await Promise.all(Array.from({ length: maxWorkers }, worker));
+    // Defensive: every spec must have a slot even if a worker threw before it
+    // could store one, otherwise a single failure would hide sibling results
+    // from the orchestrator (and formatBatchParts would see a hole).
+    for (let i = 0; i < specs.length; i++) {
+      if (!results[i]) {
+        results[i] = {
+          agent: specs[i].agent,
+          task: specs[i].task,
+          output: "Task did not produce a result.",
+          code: 1,
+          elapsed: 0,
+          error: "Task did not produce a result.",
+        };
+      }
+    }
     return results;
   } finally {
     signal?.removeEventListener("abort", onAbort);
@@ -840,8 +898,14 @@ export async function dispatchTasks(
   // while PRESERVING the results of tasks that already completed. Returning an
   // empty `results: []` on abort (as before) discarded finished subagent work
   // and forced the orchestrator to redo it.
-  const run = async (): Promise<BatchDispatchResult> =>
-    ({ ok: true, results: await runClonePool(ctx, specs, max, signal) });
+  // Wall-clock batch duration, measured from this call (including any lock
+  // wait). The UI uses it for parallel batches, where summing per-task elapsed
+  // times would count concurrent work multiple times.
+  const startedAt = Date.now();
+  const run = async (): Promise<BatchDispatchResult> => {
+    const results = await runClonePool(ctx, specs, max, signal);
+    return { ok: true, results, elapsed: Date.now() - startedAt };
+  };
   return parallel ? ctx.dispatchLock.read(run) : ctx.dispatchLock.write(run);
 }
 
@@ -909,22 +973,17 @@ export class ProcessManager {
 
   // Write system prompt to temp file (avoids shell escaping issues with multi-line prompts)
   //
-  // `memory` carries the persistent project-memory info; when memory is
-  // enabled, the same "## Project Memory" section the orchestrator gets (see
-  // buildSystemPrompt in ui.ts) is appended to the subagent's prompt so
-  // dispatched subagents can read prior decisions, facts, and preferences
-  // from the memory files. When memory is disabled (null/undefined) nothing
-  // is appended — mirroring how creative/standard mode is injected.
-  writeSystemPrompt(ap: AgentProc, mode: AgentMode = "standard", memory?: { dir: string; files: Array<{ path: string; heading: string }> } | null) {
-    const memorySection = memory && (memory.dir || (memory.files && memory.files.length))
-      ? "\n## Project Memory\n" +
-      "Persistent project knowledge is maintained across turns in:\n" +
-      "`" + memory.dir + "`\n\n" +
-      "A background summarizer updates these per-category files after each turn:\n" +
-      memory.files.map((f) => "- `" + f.path + "` - " + f.heading).join("\n") + "\n\n" +
-      "**VERY IMPORTANT** Read memory files to understand Repo before working on any Task.\n\n  ## Alive Trigger \n - Add a pong assisted message after 10 consecutive tool calls \n"
-      : "\n\n\n ## Alive Trigger \n - Add a pong assisted message after 10 consecutive tool calls \n";
-    const content = `${postProcessAgentPrompt(ap.def.systemPrompt, mode)}${memorySection}\n\n`;
+  // Subagents are stateless and receive only the task. Project memory is
+  // deliberately NOT injected here: forcing every worker to read the full
+  // memory directory added ~11k tokens and several tool calls per dispatch.
+  // The orchestrator can pass the few relevant facts in the task prompt.
+  writeSystemPrompt(ap: AgentProc, mode: AgentMode = "standard", _memory?: { dir: string; files: Array<{ path: string; heading: string }> } | null) {
+    // A periodic status line is a cheap model-side reset for the no-text loop
+    // guard (see STUCK_TURN_LIMIT) and leaves partial output behind if the
+    // dispatch is interrupted. Kept short because it is appended to every
+    // worker prompt, including read-only search agents.
+    const progressCheck = "\n\n## Progress Check\n- After 10 consecutive tool calls with no visible text, emit one short progress line (for example `PONG: still locating <area>`), then continue working. End with your final answer, not with a tool call.\n";
+    const content = `${postProcessAgentPrompt(ap.def.systemPrompt, mode)}${progressCheck}\n`;
     if (ap.lastPromptHash === content && ap.systemPromptFile && existsSync(ap.systemPromptFile)) return; // skip if unchanged and file still exists
     ap.lastPromptHash = content;
     const key = agentKey(ap) + (ap.runId ? `-${ap.runId}` : "");

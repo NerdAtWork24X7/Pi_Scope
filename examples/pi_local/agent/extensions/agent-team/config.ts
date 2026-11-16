@@ -227,8 +227,13 @@ export function scanAgents(cwd: string): AgentDef[] {
 export interface Skill {
   name: string;
   description: string;
-  /** Directory name under getAgentDir()/skills/. Used for path resolution. */
+  /** Toggle key matched against the orchestrator enable-set: the directory
+   *  name under getAgentDir()/skills/ for local skills, or the absolute
+   *  SKILL.md path for package/project skills pi loads. */
   dir: string;
+  /** Absolute SKILL.md path. Set for both local and package skills; prefer it
+   *  over resolveSkillPath(dir) so package skills resolve without a lookup. */
+  path?: string;
 }
 
 /** Parse YAML frontmatter (very limited: just `name:` and `description:`) */
@@ -312,7 +317,7 @@ function scanSkills(): { all: Skill[]; enabled: Skill[] } {
     try {
       const raw = readFileSync(skillMd, "utf-8");
       const fm = parseSkillFrontmatter(raw);
-      all.push(fm ? { name: fm.name, description: fm.description, dir: f.name } : { name: f.name, description: "", dir: f.name });
+      all.push(fm ? { name: fm.name, description: fm.description, dir: f.name, path: skillMd } : { name: f.name, description: "", dir: f.name, path: skillMd });
     } catch { /* skip unreadable */ }
   }
   return { all, enabled: all.filter(s => !disabled.has(s.dir)) };

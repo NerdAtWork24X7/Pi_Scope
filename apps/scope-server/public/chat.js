@@ -963,7 +963,8 @@
       const snap = JSON.parse(localStorage.getItem(SNAP_KEY) || "null");
       if (snap && snap.cwd === cwd) clearSnapshot();
     } catch {}
-    if (CH.workspace === cwd) {
+    const wasActive = CH.workspace === cwd;
+    if (wasActive) {
       // Back to the "Select a workspace" state — the user picks the next one
       // rather than having one loaded for them.
       CH.workspace = null;
@@ -981,14 +982,20 @@
       updateHeader();
       renderChat();
     }
+    // Keep the app-wide snapshot (breadcrumb, other views) in step too: the
+    // workspace's sessions are gone from the DB even though the next poll would
+    // not arrive for a few seconds.
+    if (state && Array.isArray(state.sessions)) {
+      state.sessions = state.sessions.filter((s) => (s.cwd || "(unknown)") !== cwd);
+    }
     renderWorkspaces();
     renderAgents();
-    // Deleting a workspace rewrites per-project config the whole app reads at
-    // boot (Agent Team, the shared cwd used by Files/Git/Terminal, and the saved
-    // workspace list), so reload instead of sitting on a half-updated state. A
-    // plain reload is enough to pick up fresh JS too: static assets are served
-    // cache-control: no-cache with an ETag, so the browser revalidates them.
-    location.reload();
+    window.SCOPE.renderSessions?.();
+    // The shared working directory followed the removed workspace. Clear it
+    // rather than leave Files/Git/Terminal pointed at a directory the app no
+    // longer lists — and do it in place. A full document reload here used to
+    // reset the app's window/rail geometry for what is just a list change.
+    if ((wasActive || state?.cwd === cwd) && typeof window.__setCwd === "function") window.__setCwd("");
   }
 
   // ─── Agent-team rail (right) ─────────────────────────────────────────────

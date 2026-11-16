@@ -23,11 +23,11 @@ import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { getAgentDir } from "@mariozechner/pi-coding-agent";
 import { mkdirSync, existsSync, readFileSync, statSync } from "fs";
 import { readdir as readdirAsync, stat as statAsync, unlink as unlinkAsync } from "fs/promises";
-import { join } from "path";
+import { join, sep } from "path";
 
-import type { AgentDef, AgentProc, TeamMember, TeamConfig, AgentTeamContext, BatchDispatchResult, AgentMode } from "./core";
+import type { AgentDef, AgentProc, TeamMember, TeamConfig, AgentTeamContext, BatchDispatchResult, AgentMode, QueuedTask } from "./core";
 import { displayName, shortModel, SessionLogger, RwLock, filterSkills, agentNameKey, DEFAULT_DISPATCH_TIMEOUT_MS, clampDispatchTimeout } from "./core";
-import { loadPersistedConfig, savePersistedConfig, scanAgents, loadTeamsYaml, discoverEnabledSkills, loadAgentMd, teamsYamlPath, persistTeams, seedProjectTeamsYaml, seedProjectConfig, resolveSkillPath } from "./config";
+import { loadPersistedConfig, savePersistedConfig, scanAgents, loadTeamsYaml, discoverEnabledSkills, discoverAllSkills, loadAgentMd, teamsYamlPath, persistTeams, seedProjectTeamsYaml, seedProjectConfig, resolveSkillPath } from "./config";
 // A subagent's skills are NOT a team setting any more: each definition's own
 // `agents/<name>.md` frontmatter `skills:` key is the single source of truth
 // (see config.ts#parseAgentFile and orchestration.ts#spawnProc). The retired
@@ -37,6 +37,7 @@ import { ProcessManager, activateTeam as activateTeamImpl, handleEvent as handle
 import { MemoryManager, createMemoryManager, extractLastAssistantText, installMemoryEscEditor, memoryFiles } from "./memory";
 import { buildSystemPrompt, initWidget as initWidgetImpl, invalidate as invalidateImpl, closeSidebar } from "./ui";
 import { registerDispatchTool, registerCommands, registerShortcut } from "./integrations";
+import { adoptQueueSession, settleQueue } from "./queue";
 import { fullModelId } from "./helpers";
 
 /** Remove session files older than 24 hours to prevent unbounded disk growth
@@ -47,6 +48,22 @@ import { fullModelId } from "./helpers";
  *  disabled session_start path so the exclusion list can't drift apart. */
 function nonDispatchTools(pi: ExtensionAPI): string[] {
   return pi.getAllTools().map(t => t.name).filter(n => n !== "dispatch_agents");
+}
+
+type SkillEntry = { name: string; description: string; dir: string; path?: string };
+
+/** Merge disk-scanned skills with skills pi has loaded from packages/project,
+ *  de-duplicated by name. The local definition wins on a collision so a
+ *  package skill can never shadow a local override in the sidebar. */
+function mergeSkills(local: SkillEntry[], external: SkillEntry[]): SkillEntry[] {
+  const seen = new Set(local.map(s => s.name));
+  const merged = [...local];
+  for (const s of external) {
+    if (seen.has(s.name)) continue;
+    seen.add(s.name);
+    merged.push(s);
+  }
+  return merged;
 }
 
 async function cleanupOldSessionFiles(sessionDir: string) {
@@ -76,7 +93,7 @@ export class AgentTeam implements AgentTeamContext {
   wCtx: any = null;
   wInvalidate: (() => void) | null = null;
   sessionDir = "";
-  skillsCache: Array<{ name: string; description: string; dir: string }> = [];
+  skillsCache: SkillEntry[] = [];
   agentMdCache: string | null = null;
   enabled = true;
   parallelDispatch = true;
@@ -91,6 +108,15 @@ export class AgentTeam implements AgentTeamContext {
   destructiveTools: string[] = ["custom_edit", "custom_write", "edit", "write", "web-fetch"];
   dispatchLock: RwLock = new RwLock();
   batchClones = new Set<AgentProc>();
+  // Task queue (/queue) — session-local; see queue.ts.
+  taskQueue: QueuedTask[] = [];
+  queueActive: QueuedTask | null = null;
+  queuePaused = false;
+  queueNextId = 1;
+  queueAwaitingStart = false;
+  queueDraining = false;
+  queueAbort: AbortController | null = null;
+  queueRanAny = false;
   /** Set of agent names that are temporarily disabled by the user */
   disabledAgents = new Set<string>();
   /** Skill directory names enabled for orchestrator system prompt. Empty = none. */
@@ -272,9 +298,9 @@ export class AgentTeam implements AgentTeamContext {
   }
 
   writeSystemPrompt(ap: AgentProc) {
-    // Pass memory info so subagent prompts get the Project Memory section when
-    // memory is enabled (mirrors how the orchestrator prompt receives it).
-    this.procMgr.writeSystemPrompt(ap, this.mode, this.memoryManager ? { dir: this.memoryDir, files: memoryFiles(this.memoryDir) } : null);
+    // Subagents receive only their own definition; project memory is no longer
+    // injected into every worker prompt (see ProcessManager.writeSystemPrompt).
+    this.procMgr.writeSystemPrompt(ap, this.mode);
   }
 
   cleanSystemPrompt(ap: AgentProc) {
@@ -285,6 +311,32 @@ export class AgentTeam implements AgentTeamContext {
 
   async dispatchTasks(tasks: Array<{ agent: string; task: string }>, signal?: AbortSignal): Promise<BatchDispatchResult> {
     return dispatchTasksImpl(this, tasks, signal);
+  }
+
+  sendUserMessage(text: string) {
+    this.pi.sendUserMessage(text);
+  }
+
+  sendCustomMessage(
+    message: { customType: string; content: string; display: boolean; details?: any },
+    options?: { triggerTurn?: boolean },
+  ) {
+    this.pi.sendMessage(message, options);
+  }
+
+  async setModel(model: any): Promise<boolean> {
+    try {
+      if (typeof this.pi.setModel !== "function") return true;
+      return await this.pi.setModel(model);
+    } catch {
+      return false;
+    }
+  }
+
+  setThinkingLevel(level: any) {
+    try {
+      if (typeof this.pi.setThinkingLevel === "function") this.pi.setThinkingLevel(level);
+    } catch { /* best effort */ }
   }
 
   async activateTeam(name: string) {
@@ -387,6 +439,42 @@ export class AgentTeam implements AgentTeamContext {
 
   // ── Agent Loading ───────────────────────────────────────────────
 
+  /** Skills pi has loaded that are NOT under the local getAgentDir()/skills
+   *  directory (those come from discoverAllSkills/discoverEnabledSkills).
+   *  Sourced from pi's live resource set via getCommands() so npm/git/local
+   *  package skills and project-scope skills appear without reimplementing
+   *  package resolution. Empty on older pi versions or before binding. */
+  private externalSkills(): SkillEntry[] {
+    try {
+      const commands = this.pi.getCommands?.() ?? [];
+      const localSkillsDir = join(getAgentDir(), "skills");
+      const out: SkillEntry[] = [];
+      for (const c of commands) {
+        if (c.source !== "skill") continue;
+        const skillPath = c.sourceInfo?.path;
+        if (!skillPath) continue;
+        if (skillPath === localSkillsDir || skillPath.startsWith(localSkillsDir + sep)) continue;
+        out.push({
+          name: c.name.replace(/^skill:/, ""),
+          // pi parses the frontmatter with a real YAML parser, so the
+          // description here is complete (mono-pi's local scan is line-based).
+          description: c.description || "",
+          dir: skillPath,
+          path: skillPath,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  /** All skills shown in the sidebar: local disk scan (including ones disabled
+   *  in settings.json) plus package/project skills pi has loaded. */
+  allSkills(): SkillEntry[] {
+    return mergeSkills(discoverAllSkills(), this.externalSkills());
+  }
+
   async loadAgents(cwd: string): Promise<void> {
 
     // Project-local so each project keeps its own session logs.
@@ -403,7 +491,7 @@ export class AgentTeam implements AgentTeamContext {
     // signature) so per-dispatch lookups never touch the filesystem.
     refreshExtensionSettings(this.cachedExtPaths);
     this.appliedExtSettingsSig = extensionSettingsSignature(this.cachedExtPaths);
-    this.skillsCache = discoverEnabledSkills();
+    this.skillsCache = mergeSkills(discoverEnabledSkills(), this.externalSkills());
     this.agentMdCache = loadAgentMd(cwd);
 
     // Materialize the project-scoped teams.yaml from the global default on
@@ -578,7 +666,7 @@ export default function (pi: ExtensionAPI) {
       cwd: process.cwd(),
       memory: team.memoryManager ? { dir: team.memoryDir, files: memoryFiles(team.memoryDir) } : null,
       agentMd: team.agentMdCache,
-      skills: filterSkills(team.skillsCache, team.orchestratorSkills).map(s => ({ name: s.name, description: s.description, path: resolveSkillPath(s.dir) })),
+      skills: filterSkills(team.skillsCache, team.orchestratorSkills).map(s => ({ name: s.name, description: s.description, path: s.path ?? resolveSkillPath(s.dir) })),
       orchestratorTools: team.activeToolList(),
     });
   });
@@ -595,6 +683,23 @@ export default function (pi: ExtensionAPI) {
     team.invalidate();
   });
 
+  // ── Task queue: advance after each settled turn ─────────────────
+
+  // agent_start proves a queued user message actually started, clearing the
+  // duplicate-settle guard. agent_settled is the definitive idle boundary;
+  // agent_end is the fallback for older pi versions.
+  pi.on("agent_start", async (_event, _ctx) => {
+    team.queueAwaitingStart = false;
+  });
+
+  pi.on("agent_end", async (_event, _ctx) => {
+    settleQueue(team, _ctx);
+  });
+
+  pi.on("agent_settled", async (_event, _ctx) => {
+    settleQueue(team, _ctx);
+  });
+
   // ── Session Start ───────────────────────────────────────────────
 
   pi.on("session_start", async (_event, _ctx) => {
@@ -604,6 +709,21 @@ export default function (pi: ExtensionAPI) {
     if (team.wCtx) { team.wCtx.ui.setWidget("agent-team", undefined); team.wInvalidate = null; }
     team.wCtx = _ctx;
     team.orchestratorModel = fullModelId(_ctx.model);
+
+    // `/queue new` hands its queue and the current model selection to the
+    // replacement session. Any other new/switch/reload starts with an empty
+    // queue, because the queue belongs to one session.
+    const startQueuedSessionTask = adoptQueueSession(team, _ctx);
+    if (!startQueuedSessionTask) {
+      team.taskQueue.length = 0;
+      team.queueActive = null;
+      team.queuePaused = false;
+      team.queueNextId = 1;
+      team.queueAwaitingStart = false;
+      team.queueDraining = false;
+      team.queueAbort = null;
+      team.queueRanAny = false;
+    }
 
     await team.loadAgents(_ctx.cwd);
 
@@ -621,6 +741,7 @@ export default function (pi: ExtensionAPI) {
         "Agent team is disabled. Use /agents-team-toggle on to enable.",
         "info",
       );
+      void startQueuedSessionTask?.();
       return;
     }
 
@@ -636,6 +757,7 @@ export default function (pi: ExtensionAPI) {
     _ctx.ui.setStatus("agent-team", `Team: ${team.activeTeam} (${team.procs.size})`);
     setAgentTeamHeader(_ctx, team.enabled, isContextPrunerEnabled(_ctx.cwd));
     team.invalidate();
+    void startQueuedSessionTask?.();
   });
 
   // ── Session Shutdown ────────────────────────────────────────────

@@ -1109,9 +1109,15 @@ window.toggleSidebar = function() {
 };
 
 function applySidebarCollapsed() {
-  document.body.classList.toggle("sidebar-collapsed", STATE.sidebarCollapsed);
+  // The Chat view hides the global aside and folds its own in-layout rail, so
+  // the global `sidebar-collapsed` class must never reach Chat: its rules
+  // (workspace rows hidden, session list centred, New session hidden) would
+  // restyle the chat rail into a session-only overlay. Only the aside's own
+  // view (Single/Trajectory/Terminal/Review/Checkpoints/Git) owns that class.
+  const isChat = STATE.view === "chat";
+  document.body.classList.toggle("sidebar-collapsed", !isChat && STATE.sidebarCollapsed);
   // In Chat the button drives the view's own workspace rail — chat.js labels it.
-  if (STATE.view === "chat" && typeof window.__chatSyncSidebarToggle === "function") {
+  if (isChat && typeof window.__chatSyncSidebarToggle === "function") {
     window.__chatSyncSidebarToggle();
     return;
   }

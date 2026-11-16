@@ -83,22 +83,24 @@ export function buildSystemPrompt(args: {
   const documenter = findEnabled("documenter");
   const harsh = findEnabled("harsh_critic");
 
-  const webFallback = searcher ? `dispatch \`${searcher}\`` : "use `web-fetch`";
+  const webFallback = searcher
+    ? `use \`web-fetch\` directly for a known URL; dispatch \`${searcher}\` only when the answer needs several sources`
+    : "use `web-fetch`";
   const fileGenNote = docGen ? `dispatch \`${docGen}\`` : "write directly (no chat dumps)";
 
   const readers = [fileReader, searcher].filter((n): n is string => !!n);
-  // Only promise parallelism when the global switch actually allows it.
+  // Prefer direct reads for a small scope; delegation is for broad or parallel work.
   const ctxGap = readers.length
-    ? "dispatch " + readers.map(tick).join("/") + (ctx.parallelDispatch ? " in parallel" : " (one at a time — parallelism is off)")
+    ? `use \`custom_read\`/\`grep\` directly for 1-3 files${ctx.parallelDispatch ? `, or dispatch ${readers.map(tick).join("/")} in parallel for broad or multi-source work` : `, or dispatch ${readers.map(tick).join("/")} one at a time for broad or multi-source work`}`
     : "inspect directly";
 
   const qualityGateStep = harsh
-    ? `Quality gate: dispatch \`${harsh}\` to audit changes (max 2 rounds).`
-    : `Self-audit against edge cases and acceptance criteria.`;
+    ? `Quality gate: dispatch \`${harsh}\` only for risky or multi-file changes (max 1 round); skip it for a small single-file edit.`
+    : `Self-audit against the acceptance criteria; skip a separate review for a trivial edit.`;
 
   const verifyStep = tester
-    ? `Verify via \`${tester}\` — run targeted checks covering edge cases.`
-    : `Run targeted checks directly — cover edge cases with execution evidence.`;
+    ? `Verify via \`${tester}\` only when behavior changed or the task is risky; for a trivial edit, inspect the diff and run the narrowest check yourself.`
+    : `Run the narrowest targeted check yourself when behavior changed.`;
 
   const docsStep = documenter
     ? `If public surfaces changed, dispatch \`${documenter}\`.`
@@ -114,7 +116,8 @@ export function buildSystemPrompt(args: {
   const subagentsSection = (!enabled || enabled.length === 0) ? "" : `## Subagents & Delegation
 Subagents are stateless, isolated workers. You own architecture, integration, and final decisions.
 - **Plan First**: Formulate subtasks and dependencies before dispatching. Provide specific objective, non-overlapping scope (files/paths/symbols), relevant context, and acceptance criteria.
-${dispatchToolNote}- **Parallel Strategy**: Run independent read-only searches/lookups in parallel (${ctxGap}). Batch file edits into single dispatches; NEVER edit or write to the same file concurrently.
+${dispatchToolNote}- **Direct First**: Handle 1-3 file reads, a known-URL fetch, and small single-file edits yourself. Dispatch only for broad search/mapping, multi-source research, or work that genuinely benefits from isolation or parallelism.
+- **Parallel Strategy**: Run independent read-only searches/lookups in parallel (${ctxGap}). Batch file edits into single dispatches; NEVER edit or write to the same file concurrently.
 - **Delegation Guidelines**: Research requires primary sources & exact versions; image tasks need absolute paths; UI tasks must include the Visual Standard in context. Review/audit tasks must name the exact files or sections to inspect and a bounded scope — never ask a reviewer to audit "everything"; split a whole-project audit into per-area tasks.
 - **Failure Protocol**: Non-zero exit, timeout, or BLOCKED = failure. Never invent success. Edit mismatch? Re-read file and send exact whitespace. Retry once with narrowed scope (max 2 retries total), then resolve directly or report blocker.
 
@@ -123,35 +126,42 @@ ${dispatchToolNote}- **Parallel Strategy**: Run independent read-only searches/l
 ${tableRows}
 `;
 
+  const wowMoment = creative
+    ? `- **Always Deliver a "Wow" Moment**: Exceed expectations with a standout highlight on every deliverable—an elegant architectural simplification, an algorithmically optimal speedup, a proactive edge-case catch, or delightful polish.\n`
+    : "";
+  const outputWowLine = creative
+    ? `- Wow Moment: <key optimization, smart leverage, or standout polish delivered>\n`
+    : "";
   const craftBar = `## Craft & Engineering Bar (Mandatory)
 - **Act Smart, Not Hard**: Find the highest-leverage solution. Check YAGNI first. Prefer platform/stdlib built-ins, then installed dependencies, before writing custom code. Choose optimal data structures and algorithms over brute-force boilerplate. Clean, decoupled modules (KISS, SOLID) without unrequested abstractions.
 - **Best Quality, Optimized Code**: High-performance, clean, robust code with minimal runtime/memory overhead. Keep diffs surgical and minimal in standard mode; clean, elegant, and justified in creative mode. ${fileGenNote ? `Docs/exports: ${fileGenNote}.` : ""}
-- **Edge Cases are Mandatory**: Every solution must proactively handle edge cases: null/undefined, empty collections, zero/boundary limits, invalid formats, off-by-one errors, async races, and network/IO failures. Never ship happy-path only.
-- **Always Deliver a "Wow" Moment**: Exceed expectations with a standout highlight on every deliverable—an elegant architectural simplification, an algorithmically optimal speedup, a proactive edge-case catch, or delightful polish.
-- **UI/Visual Standard**: Modern, distinctive, accessible, responsive—tailored to this product, not generic AI templates. Purposeful typography (2-3 sizes), cohesive spacing, one intentional accent color, visible focus states, mobile-responsive layouts, designed empty/loading/error states, and smooth purposeful motion. Zero bloat, fast first-paint, no layout shifts.`;
+- **Edge Cases that Matter**: Handle the edge cases the task actually implies: null/undefined, empty collections, zero/boundary limits, invalid formats, off-by-one errors, async races, and network/IO failures. Do not invent extra scope or harden cases the brief excludes.
+${wowMoment}- **UI/Visual Standard**: Modern, distinctive, accessible, responsive—tailored to this product, not generic AI templates. Purposeful typography (2-3 sizes), cohesive spacing, one intentional accent color, visible focus states, mobile-responsive layouts, designed empty/loading/error states, and smooth purposeful motion. Zero bloat, fast first-paint, no layout shifts.`;
 
   const workflowSection = creative
     ? `## Execution Workflow
-1. Read files in .pi_memory/ folder to understand the current architecture, task breakdown, and previous steps.
-2. **Research**: Research the problem space to understand the best approach to solve the problem from web search.
-3. **Plan and Architect**: Determine the best approach to solve the problem; close context gaps: ${ctxGap}; update architecture and high-level task breakdown in .pi_memory/architecture.md
-4. **Delegate & Execute**: ${taskRouting}. Choose the highest-quality approach, giving subagents clear context.
-5. **Refine & Verify**: Critically iterate. ${creativeCritiquePhrase}. ${creativeVerifyPhrase}. Ensure edge cases and the Craft Bar are cleared.
-6. **Finalize**: Inspect final diff, ensure execution evidence, and summarize decisions.`
+1. **Research**: Research the problem space to understand the best approach to solve the problem from web search.
+2. **Plan and Architect**: Determine the best approach to solve the problem; close context gaps: ${ctxGap}; update architecture and high-level task breakdown in .pi_memory/architecture.md
+3. **Delegate & Execute**: ${taskRouting}. Choose the highest-quality approach, giving subagents clear context.
+4. **Refine & Verify**: Critically iterate. ${creativeCritiquePhrase}. ${creativeVerifyPhrase}. Ensure edge cases and the Craft Bar are cleared.
+5. **Finalize**: Inspect final diff, ensure execution evidence, and summarize decisions.`
     : `## Execution Workflow
-1. Read files in .pi_memory/ folder to understand the current architecture, task breakdown, and previous steps.
-2. **Plan**: Define acceptance criteria, identify edge cases, and map required subagents and dependencies.
-3. **Inspect**: Check relevant files and close context gaps (${ctxGap}). ${creative ? "" : "Read targeted line ranges; never read full files when grep/range suffices."}
-4. **Delegate & Execute**: ${taskRouting}. Provide explicit scope and acceptance criteria. Synthesize outputs and reconcile conflicts.
-5. **Audit & Verify**: ${qualityGateStep} ${verifyStep} Confirm edge cases are tested and execution evidence is captured.
-6. **Finalize**: ${docsStep} Inspect diff against the Craft Bar. Ensure no unverified claims or regressions remain.`;
+1. **Plan**: Define acceptance criteria, identify edge cases, and map required subagents and dependencies.
+2. **Inspect**: Check relevant files and close context gaps (${ctxGap}). Read targeted line ranges; never read full files when grep/range suffices.
+3. **Delegate & Execute**: ${taskRouting}. Handle small single-file work directly; dispatch only when it is broader or benefits from isolation/parallelism. Provide explicit scope and acceptance criteria. Synthesize outputs and reconcile conflicts.
+4. **Audit & Verify**: ${qualityGateStep} ${verifyStep} Confirm the acceptance criteria and the edge cases the task implies are covered.
+5. **Finalize**: ${docsStep} Inspect diff against the Craft Bar. Ensure no unverified claims or regressions remain.`;
 
   const agentMdSection = args.agentMd ? "\n## Project AGENTS.md\n" + args.agentMd.trim() + "\n" : "";
   const skillsSection = args.skills && args.skills.length ? "\n## Skills\nEnabled skills — read each skill's `SKILL.md` for full instructions:\n" + args.skills.map(s => "- **" + s.name + "**" + (s.path ? " (`" + s.path + "`)" : "") + ": " + (s.description || "(no description)")).join("\n") + "\n" : "";
-  const memorySection = args.memory && (args.memory.dir || (args.memory.files && args.memory.files.length))
-    ? "\n## Project Memory\nMemory directory = `" + args.memory.dir + "`:\n" +
-    args.memory.files.map(f => "- `" + relativeToDir(f.path, args.memory.dir) + "` - " + f.heading).join("\n") +
-    "\n\n**VERY IMPORTANT** Read memory files to understand Repo before working on any Task.\n"
+  // Optional: the orchestrator reads these only when it lacks context. Forcing
+  // every turn to read the full memory directory added ~11k tokens and several
+  // tool calls before any real work started.
+  const mem = args.memory;
+  const memorySection = mem && (mem.dir || (mem.files && mem.files.length))
+    ? "\n## Project Memory (optional)\nRead a file only when the task depends on prior decisions, facts, or conventions you lack:\n" +
+    mem.files.map(f => "- `" + relativeToDir(f.path, mem.dir) + "` - " + f.heading).join("\n") +
+    "\n"
     : "";
 
   const enabledTools = (args.orchestratorTools && args.orchestratorTools.length) ? args.orchestratorTools : ctx.activeToolList();
@@ -174,8 +184,7 @@ ${agentMdSection}${skillsSection}${memorySection}
 
 ## Output Format (omit inapplicable lines)
 - Result: <summary of changes, solution, or answer>
-- Wow Moment: <key optimization, smart leverage, or standout polish delivered>
-- Files Changed: <file>: <concise description of changes>
+${outputWowLine}- Files Changed: <file>: <concise description of changes>
 - Verification & Edge Cases: <command/test>: <evidence of pass, including edge cases tested>
 - Design Check (UI only): <distinctive styling + visual polish confirmation, or N/A>
 - Remaining / Next Steps: <blockers, unverified items, or recommended follow-ups>
@@ -239,7 +248,7 @@ export function initWidget(ctx: AgentTeamContext) {
             theme.fg("border", " ".repeat(Math.max(0, width - 4 - hintVis - 2)) + " │");
           const topBorder = boxBorder(theme, width, "top");
           const bottomBorder = boxBorder(theme, width, "bottom");
-          text.setText([topBorder, hintLine, bottomBorder].join("\n"));
+          text.setText([topBorder, hintLine, bottomBorder, ...renderQueuePanel(ctx, width, theme)].join("\n"));
           return text.render(width);
         }
 
@@ -280,6 +289,7 @@ export function initWidget(ctx: AgentTeamContext) {
         const parts = [topBorder, headerLine, sepLine, ...boxedRows];
         if (logRows.length) parts.push(boxBorder(theme, width, "sep"), ...logRows);
         parts.push(bottomBorder);
+        parts.push(...renderQueuePanel(ctx, width, theme));
 
         text.setText(parts.join("\n"));
         return text.render(width);
@@ -294,6 +304,50 @@ export function initWidget(ctx: AgentTeamContext) {
 }
 
 const LOG_PANEL_LINES = 6; // max log lines shown per agent panel
+const QUEUE_PANEL_ROWS = 4; // waiting queue rows before collapsing to "+N more"
+
+/** Queue panel rendered directly below the Subagent Team box. Hidden while the
+ *  queue is empty so the widget keeps its original footprint. */
+function renderQueuePanel(ctx: AgentTeamContext, width: number, theme: any): string[] {
+  const active = ctx.queueActive;
+  const waiting = ctx.taskQueue;
+  if (!active && waiting.length === 0) return [];
+
+  const innerW = Math.max(1, width - 4);
+  const counts = `${active ? "1 running · " : ""}${waiting.length} waiting${ctx.queuePaused ? " · paused" : ""}`;
+  const title = "Task Queue";
+  const right = trunc(counts, Math.max(0, innerW - title.length - 1));
+  const gap = Math.max(1, innerW - title.length - [...right].length);
+  const header =
+    theme.fg("border", "│ ") +
+    theme.fg("accent", theme.bold(title)) +
+    " ".repeat(gap) +
+    theme.fg("dim", right) +
+    " " + theme.fg("border", "│");
+
+  const rows: string[] = [];
+  const pushRow = (item: { id: number; task: string; agent?: string; orchestrator?: boolean; newSession?: boolean }, pos: number | null) => {
+    const prefix = pos === null ? "▶ " : `${pos + 1}. `;
+    const target = item.newSession ? "new session · " : item.agent ? `${item.agent} · ` : item.orchestrator ? "orchestrator · " : "";
+    const body = trunc(`${prefix}#${item.id} ${target}${item.task.replace(/\s+/g, " ").trim()}`, innerW);
+    rows.push(
+      theme.fg("border", "│ ") +
+      padToVis(theme.fg(pos === null ? "accent" : "text", body), innerW) +
+      " " + theme.fg("border", "│"),
+    );
+  };
+
+  if (active) pushRow(active, null);
+  const shown = waiting.slice(0, QUEUE_PANEL_ROWS);
+  shown.forEach((it, i) => pushRow(it, i));
+  const hidden = waiting.length - shown.length;
+  if (hidden > 0) {
+    const more = trunc(`… +${hidden} more waiting (use /queue list)`, innerW);
+    rows.push(theme.fg("border", "│ ") + padToVis(theme.fg("dim", more), innerW) + " " + theme.fg("border", "│"));
+  }
+
+  return [boxBorder(theme, width, "top"), header, boxBorder(theme, width, "sep"), ...rows, boxBorder(theme, width, "bottom")];
+}
 
 /** Present the logical order of a bounded log without changing the hot-path
  *  append representation used by SessionLogger. */
