@@ -97,7 +97,59 @@ for (let i = 0; i < argv.length; i++) {
 
 const NODE_MAJOR = parseInt(process.versions.node.split(".")[0], 10);
 if (NODE_MAJOR < 24) {
-  die(`Node.js 24+ required (running ${process.version}) — the server runs its .ts sources directly`);
+  // The shims hand off to whatever `node` PATH resolves first, which is not
+  // always new enough (e.g. an old pi-bundled Node shadowing a system Node 24).
+  // Before giving up, look for another Node >=24 on PATH and re-launch under
+  // it - one place fixes .cmd, the POSIX shim and a direct `node pi-scope.mjs`.
+  const nodeMajor = (out) => {
+    const m = /^v?(\d+)\./.exec((out || "").trim());
+    return m ? parseInt(m[1], 10) : NaN;
+  };
+  const findNode24 = () => {
+    const names = isWin ? ["node.exe"] : ["node"];
+    const seen = new Set();
+    for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+      if (!dir) continue;
+      for (const name of names) {
+        const candidate = path.join(dir, name);
+        const key = isWin ? candidate.toLowerCase() : candidate;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (path.resolve(candidate).toLowerCase() === path.resolve(process.execPath).toLowerCase()) continue;
+        try { if (!fs.statSync(candidate).isFile()) continue; } catch { continue; }
+        const res = spawnSync(candidate, ["--version"], { encoding: "utf8", timeout: 5000, windowsHide: true });
+        if (res.error || res.status !== 0 || !(nodeMajor(res.stdout) >= 24)) continue;
+        return { bin: candidate, version: (res.stdout || "").trim() };
+      }
+    }
+    return null;
+  };
+  if (!process.env.PI_SCOPE_NODE_REEXEC) {
+    const newer = findNode24();
+    if (newer) {
+      info(`Node ${process.version} is too old — re-launching with ${newer.version} (${newer.bin})…`);
+      const res = spawnSync(newer.bin, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], {
+        stdio: "inherit",
+        env: { ...process.env, PI_SCOPE_NODE_REEXEC: "1" },
+      });
+      if (res.error) die(`could not re-launch with ${newer.bin}: ${res.error.message}`);
+      process.exit(res.status ?? 1);
+    }
+  }
+  die(`Node.js 24+ required (running ${process.version}) — the server runs its .ts sources directly. Install Node 24+ (https://nodejs.org) or put it first on PATH`);
+}
+
+// Children resolve `node` from PATH (Electron boots the server as plain
+// `node`, the server spawns its agents from PATH). If PATH's first `node` is
+// older than this process, they would start under the wrong Node even though
+// we got here via a Node 24+ binary - so make this Node win for children.
+{
+  const nodeDir = path.dirname(process.execPath);
+  const entries = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  const norm = (p) => (isWin ? p.toLowerCase() : p);
+  if (!entries.length || norm(path.resolve(entries[0])) !== norm(path.resolve(nodeDir))) {
+    process.env.PATH = nodeDir + path.delimiter + (process.env.PATH || "");
+  }
 }
 
 // ── Config: real env > scope.env file > defaults ────────────────────────────
